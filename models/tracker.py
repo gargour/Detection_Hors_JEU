@@ -1,12 +1,14 @@
 from deep_sort_realtime.deepsort_tracker import DeepSort
 import numpy as np
 from sklearn.cluster import KMeans
+import cv2
 
 class Tracker:
     def __init__(self):
-        self.tracker        = DeepSort(max_age=30, n_init=3, max_iou_distance=0.7)
+        self.tracker        = DeepSort(max_age=30, n_init=2, max_iou_distance=0.7)
         self.team_colors    = {}
         self._color_samples = {}
+        self._assigned      = False
 
     def update(self, frame, detections):
         persons = [d for d in detections if d["cls"] == 0]
@@ -20,32 +22,41 @@ class Tracker:
             if not t.is_confirmed():
                 continue
             tid = t.track_id
-            x1, y1, x2, y2 = map(int, t.to_ltrb())
+            x1,y1,x2,y2 = map(int, t.to_ltrb())
             self._sample_color(frame, tid, x1, y1, x2, y2)
             kpts = self._match_kpts(persons, [x1,y1,x2,y2])
-            results.append({"track_id": tid, "bbox": [x1,y1,x2,y2],
+            results.append({"track_id": tid,
+                             "bbox": [x1,y1,x2,y2],
                              "team": self.team_colors.get(tid, -1),
                              "keypoints": kpts})
         return results
 
     def _sample_color(self, frame, tid, x1, y1, x2, y2):
+        # Prendre le torse (tiers superieur du corps)
+        h = y2 - y1
+        ty, by = y1 + h//5, y1 + h//2
         cx = (x1+x2)//2
-        cy = y1 + (y2-y1)//4
-        patch = frame[max(0,cy-10):cy+10, max(0,cx-10):cx+10]
+        patch = frame[max(0,ty):by, max(0,cx-15):cx+15]
         if patch.size == 0:
             return
-        self._color_samples.setdefault(tid, []).append(patch.reshape(-1,3).mean(axis=0))
-        if len(self._color_samples[tid]) == 20:
+        # Convertir en HSV pour ignorer l eclairage
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        avg = hsv.reshape(-1,3).mean(axis=0)
+        self._color_samples.setdefault(tid, []).append(avg)
+        # Reassigner toutes les 30 frames pour s adapter
+        if len(self._color_samples[tid]) % 15 == 0:
             self._assign_teams()
 
     def _assign_teams(self):
-        ids = list(self._color_samples.keys())
+        ids = [i for i,v in self._color_samples.items() if len(v) >= 5]
         if len(ids) < 2:
             return
-        X  = np.array([np.mean(self._color_samples[i], axis=0) for i in ids])
-        km = KMeans(n_clusters=2, n_init=10, random_state=0).fit(X)
+        X = np.array([np.mean(self._color_samples[i], axis=0) for i in ids])
+        n = min(2, len(ids))
+        km = KMeans(n_clusters=n, n_init=10, random_state=0).fit(X)
         for i, tid in enumerate(ids):
             self.team_colors[tid] = int(km.labels_[i])
+        self._assigned = True
 
     def _match_kpts(self, dets, bbox):
         best, best_iou = None, 0
